@@ -1,0 +1,279 @@
+/**
+ * SQLite layer using better-sqlite3 (synchronous, fast, single-process safe).
+ *
+ * better-sqlite3 vs node-sqlite3:
+ *   - synchronous API => no callback hell, easier reasoning
+ *   - faster for single-process workloads (this app is single-process)
+ *   - WAL mode is enabled below for better concurrent reader behavior
+ *
+ * The connection is opened once and reused. Migrations run idempotently
+ * via `CREATE TABLE IF NOT EXISTS` plus a small bot_state version key.
+ */
+
+import Database from 'better-sqlite3';
+import type { Database as DB } from 'better-sqlite3';
+import path from 'path';
+import fs from 'fs';
+
+let _db: DB | null = null;
+
+const SCHEMA_VERSION = 2;
+
+const MIGRATIONS: string[] = [
+  // v1: initial schema
+  `
+  CREATE TABLE IF NOT EXISTS tracked_wallets (
+    address     TEXT PRIMARY KEY,
+    nickname    TEXT NOT NULL,
+    notes       TEXT,
+    added_at    INTEGER NOT NULL,
+    active      INTEGER NOT NULL DEFAULT 1
+  );
+
+  CREATE TABLE IF NOT EXISTS vetting_results (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    wallet_address      TEXT NOT NULL,
+    run_at              INTEGER NOT NULL,
+    verdict             TEXT NOT NULL,
+    criteria_met        INTEGER NOT NULL,
+    criteria_total      INTEGER NOT NULL,
+    realized_pnl_usd    REAL,
+    win_rate            REAL,
+    total_trades        INTEGER,
+    unique_tokens       INTEGER,
+    avg_hold_minutes    REAL,
+    funding_source      TEXT,
+    sniper_buy_pct      REAL,
+    raw_report_json     TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_vetting_results_wallet
+    ON vetting_results(wallet_address, run_at DESC);
+
+  CREATE TABLE IF NOT EXISTS tx_cache (
+    signature       TEXT PRIMARY KEY,
+    wallet_address  TEXT NOT NULL,
+    slot            INTEGER NOT NULL,
+    block_time      INTEGER NOT NULL,
+    parsed_json     TEXT NOT NULL,
+    fetched_at      INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_tx_cache_wallet_time
+    ON tx_cache(wallet_address, block_time DESC);
+
+  CREATE TABLE IF NOT EXISTS alerts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    signature       TEXT UNIQUE NOT NULL,
+    wallet_address  TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    token_address   TEXT NOT NULL,
+    token_symbol    TEXT,
+    sol_amount      REAL,
+    usd_value       REAL,
+    fired_at        INTEGER NOT NULL,
+    sheets_logged   INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_alerts_fired_at
+    ON alerts(fired_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_alerts_wallet
+    ON alerts(wallet_address, fired_at DESC);
+
+  CREATE TABLE IF NOT EXISTS bot_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  -- Cache table for historical SOL prices keyed by minute timestamp.
+  -- Used by the vetting PnL calculator.
+  CREATE TABLE IF NOT EXISTS price_cache (
+    minute_ts   INTEGER PRIMARY KEY,
+    sol_usd     REAL NOT NULL,
+    fetched_at  INTEGER NOT NULL
+  );
+
+  -- Cache for token mint creation slots (for sniper detection).
+  CREATE TABLE IF NOT EXISTS mint_creation_cache (
+    mint           TEXT PRIMARY KEY,
+    creation_slot  INTEGER NOT NULL,
+    fetched_at     INTEGER NOT NULL
+  );
+  `,
+
+  // v2: Phase C — alerts gets two new columns and an extra index.
+  //
+  //   sheets_row    -> row number returned by Sheets API append; lets the
+  //                    "Add note" callback edit the right row later.
+  //   token_amount  -> human-units of the token leg of the swap; needed to
+  //                    prorate realized PnL on partial sells.
+  //
+  // SQLite ALTER TABLE supports adding nullable columns without default.
+  `
+  ALTER TABLE alerts ADD COLUMN sheets_row INTEGER;
+  ALTER TABLE alerts ADD COLUMN token_amount REAL;
+  CREATE INDEX IF NOT EXISTS idx_alerts_wallet_token
+    ON alerts(wallet_address, token_address, fired_at);
+  `,
+];
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+export function initDb(dbPath: string): DB {
+  if (_db) return _db;
+
+  // Ensure the parent dir exists. The config loader does this too,
+  // but defending here keeps tests / CLI scripts safe.
+  const dir = path.dirname(dbPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+
+  const db = new Database(dbPath);
+  // WAL gives us better concurrent read performance and crash safety.
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('synchronous = NORMAL');
+
+  runMigrations(db);
+
+  _db = db;
+  return db;
+}
+
+export function getDb(): DB {
+  if (!_db) {
+    throw new Error('Database not initialized. Call initDb(path) first.');
+  }
+  return _db;
+}
+
+export function closeDb(): void {
+  if (_db) {
+    _db.close();
+    _db = null;
+  }
+}
+
+function runMigrations(db: DB): void {
+  // Make sure bot_state exists so we can read the version key.
+  db.exec(`CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+  const row = db
+    .prepare<[], { value: string }>(`SELECT value FROM bot_state WHERE key = 'schema_version'`)
+    .get();
+  const currentVersion = row ? Number(row.value) : 0;
+
+  if (currentVersion >= SCHEMA_VERSION) return;
+
+  const tx = db.transaction(() => {
+    for (let v = currentVersion; v < SCHEMA_VERSION; v++) {
+      db.exec(MIGRATIONS[v]);
+    }
+    db.prepare(
+      `INSERT INTO bot_state (key, value) VALUES ('schema_version', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    ).run(String(SCHEMA_VERSION));
+  });
+  tx();
+}
+
+// ---------------------------------------------------------------------------
+// Typed row interfaces
+// ---------------------------------------------------------------------------
+
+export interface TrackedWalletRow {
+  address: string;
+  nickname: string;
+  notes: string | null;
+  added_at: number;
+  active: number;
+}
+
+export interface AlertRow {
+  id: number;
+  signature: string;
+  wallet_address: string;
+  action: 'BUY' | 'SELL';
+  token_address: string;
+  token_symbol: string | null;
+  sol_amount: number | null;
+  usd_value: number | null;
+  fired_at: number;
+  sheets_logged: number;
+  sheets_row: number | null;
+  token_amount: number | null;
+}
+
+export interface VettingResultRow {
+  id: number;
+  wallet_address: string;
+  run_at: number;
+  verdict: 'PASS' | 'FAIL';
+  criteria_met: number;
+  criteria_total: number;
+  realized_pnl_usd: number | null;
+  win_rate: number | null;
+  total_trades: number | null;
+  unique_tokens: number | null;
+  avg_hold_minutes: number | null;
+  funding_source: string | null;
+  sniper_buy_pct: number | null;
+  raw_report_json: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// bot_state helpers
+// ---------------------------------------------------------------------------
+
+export function setState(key: string, value: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO bot_state (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    )
+    .run(key, value);
+}
+
+export function getState(key: string): string | null {
+  const row = getDb()
+    .prepare<[string], { value: string }>(`SELECT value FROM bot_state WHERE key = ?`)
+    .get(key);
+  return row ? row.value : null;
+}
+
+// ---------------------------------------------------------------------------
+// Stat helpers used by /status (Phase A)
+// ---------------------------------------------------------------------------
+
+export interface StatusCounts {
+  trackedWallets: number;
+  alertsToday: number;
+  alertsThisWeek: number;
+  lastAlertAt: number | null;
+  paused: boolean;
+}
+
+export function getStatusCounts(): StatusCounts {
+  const db = getDb();
+  const now = Date.now();
+  const dayAgo = now - 24 * 60 * 60 * 1000;
+  const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+
+  const tracked = db
+    .prepare<[], { c: number }>(`SELECT COUNT(*) AS c FROM tracked_wallets WHERE active = 1`)
+    .get();
+  const today = db
+    .prepare<[number], { c: number }>(`SELECT COUNT(*) AS c FROM alerts WHERE fired_at >= ?`)
+    .get(dayAgo);
+  const week = db
+    .prepare<[number], { c: number }>(`SELECT COUNT(*) AS c FROM alerts WHERE fired_at >= ?`)
+    .get(weekAgo);
+  const last = db
+    .prepare<[], { fired_at: number | null }>(`SELECT MAX(fired_at) AS fired_at FROM alerts`)
+    .get();
+
+  return {
+    trackedWallets: tracked?.c ?? 0,
+    alertsToday: today?.c ?? 0,
+    alertsThisWeek: week?.c ?? 0,
+    lastAlertAt: last?.fired_at ?? null,
+    paused: getState('alerts_paused') === '1',
+  };
+}

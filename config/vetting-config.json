@@ -1,0 +1,23 @@
+{
+  "lookbackDays": 30,
+  "thresholds": {
+    "minRealizedPnlUsd": 10000,
+    "minWinRate": 0.5,
+    "minTradesPerMonth": 20,
+    "maxTradesPerMonth": 200,
+    "minAverageHoldTimeMinutes": 10,
+    "minUniqueTokens": 10
+  },
+  "fundingTrace": {
+    "maxHops": 2,
+    "treatAsInformational": true
+  },
+  "sniperDetection": {
+    "slotToleranceForLaunchBuy": 2,
+    "warnIfSniperBuyPctAbove": 0.05
+  },
+  "verdict": {
+    "passIfCriteriaMetAtLeast": 6,
+    "criteriaTotal": 7
+  }
+}
