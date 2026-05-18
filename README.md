@@ -81,6 +81,21 @@ Open Telegram, message your bot `/status`. You should get a status card showing 
 7. Copy the spreadsheet ID from the URL (the part between `/d/` and `/edit`) into `GOOGLE_SHEETS_ID`.
 8. Create a tab named `Trades` (or whatever you set `GOOGLE_SHEETS_TAB` to). Paste the journal headers in row 1 (see "Journal schema" below).
 
+### Production (Railway, Fly, etc.) — base64 the service account into an env var
+
+Hosts that don't have persistent disk can't read `service-account.json`. Use `GOOGLE_SERVICE_ACCOUNT_B64` instead:
+
+```
+# Linux
+base64 -w 0 service-account.json
+# macOS
+base64 -i service-account.json
+# PowerShell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("service-account.json"))
+```
+
+Paste the resulting single-line string into the `GOOGLE_SERVICE_ACCOUNT_B64` env var in your host's dashboard. When the bot starts it prefers the env var over a file on disk, so you don't have to remove the file in local dev. `npm run test:sheets` honours the same priority and will tell you which source it loaded from.
+
 ---
 
 ## Helius webhook setup (local dev with ngrok)

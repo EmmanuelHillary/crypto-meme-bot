@@ -63,24 +63,56 @@ function getClient(): sheets_v4.Sheets {
   if (!_spreadsheetId || !_tab) {
     throw new Error('initSheets(config) must be called before any Sheets call');
   }
-  // Resolve the SA path against the project root, not cwd, so PM2 etc work.
-  const saPath = path.resolve(process.cwd(), getServiceAccountPath());
-  if (!fs.existsSync(saPath)) {
-    throw new Error(`Service account file not found at ${saPath}`);
-  }
-  const sa = JSON.parse(fs.readFileSync(saPath, 'utf8'));
-  const auth = new google.auth.JWT({
-    email: sa.client_email,
-    key: sa.private_key,
+  const credentials = loadServiceAccountCredentials();
+  const auth = new google.auth.GoogleAuth({
+    credentials,
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
   });
   _client = google.sheets({ version: 'v4', auth });
   return _client;
 }
 
-function getServiceAccountPath(): string {
-  // Lazy reach into env so the lazy client doesn't drag in config.ts here.
-  return process.env.GOOGLE_SERVICE_ACCOUNT_PATH ?? './service-account.json';
+/**
+ * Load Google service-account credentials.
+ *
+ *  Priority 1 — GOOGLE_SERVICE_ACCOUNT_B64 (production / Railway / Fly /
+ *               anywhere files don't persist). Base64-encoded JSON.
+ *  Priority 2 — GOOGLE_SERVICE_ACCOUNT_PATH file on disk (local dev).
+ *               Defaults to ./service-account.json.
+ *
+ * Throws a helpful error if neither is available.
+ */
+function loadServiceAccountCredentials(): Record<string, unknown> {
+  const b64 = process.env.GOOGLE_SERVICE_ACCOUNT_B64;
+  if (b64 && b64.length > 0) {
+    let decoded: string;
+    try {
+      decoded = Buffer.from(b64, 'base64').toString('utf8');
+    } catch (err) {
+      throw new Error(
+        `Failed to base64-decode GOOGLE_SERVICE_ACCOUNT_B64: ${(err as Error).message}`
+      );
+    }
+    try {
+      return JSON.parse(decoded) as Record<string, unknown>;
+    } catch (err) {
+      throw new Error(
+        `GOOGLE_SERVICE_ACCOUNT_B64 decoded to invalid JSON: ${(err as Error).message}`
+      );
+    }
+  }
+
+  const filePath = process.env.GOOGLE_SERVICE_ACCOUNT_PATH ?? './service-account.json';
+  const absolutePath = path.resolve(filePath);
+  if (fs.existsSync(absolutePath)) {
+    return JSON.parse(fs.readFileSync(absolutePath, 'utf8')) as Record<string, unknown>;
+  }
+
+  throw new Error(
+    'Google service account not found. Set GOOGLE_SERVICE_ACCOUNT_B64 env var ' +
+      'or provide a service-account.json file (path configurable via ' +
+      'GOOGLE_SERVICE_ACCOUNT_PATH).'
+  );
 }
 
 // ---------------------------------------------------------------------------

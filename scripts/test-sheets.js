@@ -25,27 +25,21 @@ const { google } = require('googleapis');
 
 async function main() {
   const sheetsId = process.env.GOOGLE_SHEETS_ID;
-  const saPath = process.env.GOOGLE_SERVICE_ACCOUNT_PATH || './service-account.json';
   const tab = process.env.GOOGLE_SHEETS_TAB || 'Trades';
 
   if (!sheetsId) throw new Error('GOOGLE_SHEETS_ID is not set in .env');
 
-  const absSaPath = path.resolve(process.cwd(), saPath);
-  if (!fs.existsSync(absSaPath)) {
-    throw new Error(`Service account file not found at ${absSaPath}`);
-  }
-  const sa = JSON.parse(fs.readFileSync(absSaPath, 'utf8'));
-  if (!sa.client_email || !sa.private_key) {
+  const { credentials, source } = loadServiceAccountCredentials();
+  if (!credentials.client_email || !credentials.private_key) {
     throw new Error('Service account JSON is missing client_email or private_key');
   }
 
-  console.log('→ Service account:', sa.client_email);
+  console.log('→ Service account:', credentials.client_email, `(from ${source})`);
   console.log('→ Spreadsheet ID :', sheetsId);
   console.log('→ Tab            :', tab);
 
-  const auth = new google.auth.JWT({
-    email: sa.client_email,
-    key: sa.private_key,
+  const auth = new google.auth.GoogleAuth({
+    credentials,
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
   });
 
@@ -108,6 +102,41 @@ async function main() {
   console.log('    Updated range:', append.data.updates && append.data.updates.updatedRange);
 
   console.log('\n✅ Google Sheets connectivity OK.');
+}
+
+// ---------------------------------------------------------------------------
+// Credential loader — same priority as src/journal/sheets.ts:
+//   1. GOOGLE_SERVICE_ACCOUNT_B64 (production / Railway)
+//   2. GOOGLE_SERVICE_ACCOUNT_PATH file on disk (local dev)
+// ---------------------------------------------------------------------------
+function loadServiceAccountCredentials() {
+  const b64 = process.env.GOOGLE_SERVICE_ACCOUNT_B64;
+  if (b64 && b64.length > 0) {
+    let decoded;
+    try {
+      decoded = Buffer.from(b64, 'base64').toString('utf8');
+    } catch (err) {
+      throw new Error(
+        `Failed to base64-decode GOOGLE_SERVICE_ACCOUNT_B64: ${err.message}`
+      );
+    }
+    return {
+      credentials: JSON.parse(decoded),
+      source: 'GOOGLE_SERVICE_ACCOUNT_B64',
+    };
+  }
+  const saPath = process.env.GOOGLE_SERVICE_ACCOUNT_PATH || './service-account.json';
+  const absSaPath = path.resolve(process.cwd(), saPath);
+  if (!fs.existsSync(absSaPath)) {
+    throw new Error(
+      `Service account file not found at ${absSaPath} and ` +
+        'GOOGLE_SERVICE_ACCOUNT_B64 is not set.'
+    );
+  }
+  return {
+    credentials: JSON.parse(fs.readFileSync(absSaPath, 'utf8')),
+    source: absSaPath,
+  };
 }
 
 main().catch((err) => {
