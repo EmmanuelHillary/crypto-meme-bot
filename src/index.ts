@@ -26,6 +26,7 @@ import { initHeliusWebhook, syncWebhook, verifyWebhookHealth } from './tracking/
 import { getAllSubscribedAddresses } from './tracking/wallets';
 import { initAlerts } from './tracking/alerts';
 import { initSheets } from './journal/sheets';
+import { startWatcherLoop, stopWatcherLoop } from './coordination/watcher';
 
 const HEALTH_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 let _healthTimer: NodeJS.Timeout | null = null;
@@ -55,6 +56,7 @@ async function main(): Promise<void> {
 
   await registerHeliusWebhookOnBoot();
   startHealthMonitor();
+  startWatcherLoop(config.coordination);
 
   try {
     await broadcast(
@@ -135,6 +137,9 @@ function installShutdownHandlers(): void {
     if (_healthTimer) {
       clearInterval(_healthTimer);
       _healthTimer = null;
+    }
+    try { stopWatcherLoop(); } catch (err) {
+      logger.warn('Watcher stop error', { error: (err as Error).message });
     }
     try { await stopTelegram(); } catch (err) {
       logger.warn('Telegram stop error', { error: (err as Error).message });

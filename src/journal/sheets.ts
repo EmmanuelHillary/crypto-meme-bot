@@ -49,9 +49,30 @@ const COLUMNS = [
 ];
 const NOTES_COLUMN_INDEX = 25; // 1-based: column Y
 
+const COORD_TAB_DEFAULT = 'Coordination';
+const COORD_COLUMNS = [
+  'Timestamp',
+  'Token Symbol',
+  'Token Name',
+  'Token Address',
+  'Market Cap',
+  'Liquidity',
+  'Wallet Count',
+  'Wallets',
+  'Window Start',
+  'Window End',
+  'DexScreener Link',
+  'Rugcheck Link',
+  'Bubblemaps Link',
+  'Outcome',
+  'My Action',
+  'Notes',
+];
+
 let _client: sheets_v4.Sheets | null = null;
 let _spreadsheetId: string | null = null;
 let _tab: string | null = null;
+let _coordTab: string = COORD_TAB_DEFAULT;
 
 export function initSheets(config: AppConfig): void {
   _spreadsheetId = config.google.sheetsId;
@@ -249,3 +270,84 @@ function columnIndexToLetter(n: number): string {
 }
 
 export const SHEETS_COLUMNS = COLUMNS;
+
+// ---------------------------------------------------------------------------
+// Phase D — Coordination tab
+// ---------------------------------------------------------------------------
+
+export interface CoordinationRowData {
+  timestampIso: string;
+  tokenSymbol: string | null;
+  tokenName: string | null;
+  tokenAddress: string;
+  marketCapUsd: number | null;
+  liquidityUsd: number | null;
+  walletCount: number;
+  wallets: string;
+  windowStartIso: string;
+  windowEndIso: string;
+  dexscreenerLink: string;
+  rugcheckLink: string;
+  bubblemapsLink: string;
+}
+
+export async function appendCoordinationRow(row: CoordinationRowData): Promise<number | null> {
+  const client = getClient();
+  await ensureCoordinationTabAndHeaders(client);
+  const values = [
+    row.timestampIso,
+    row.tokenSymbol ?? '',
+    row.tokenName ?? '',
+    row.tokenAddress,
+    row.marketCapUsd ?? '',
+    row.liquidityUsd ?? '',
+    row.walletCount,
+    row.wallets,
+    row.windowStartIso,
+    row.windowEndIso,
+    row.dexscreenerLink,
+    row.rugcheckLink,
+    row.bubblemapsLink,
+    '', '', '', // Outcome, My Action, Notes — manual columns
+  ];
+  const res = await client.spreadsheets.values.append({
+    spreadsheetId: _spreadsheetId!,
+    range: `${_coordTab}!A1`,
+    valueInputOption: 'USER_ENTERED',
+    requestBody: { values: [values] },
+  });
+  return parseAppendedRow(res.data.updates?.updatedRange ?? '');
+}
+
+async function ensureCoordinationTabAndHeaders(client: sheets_v4.Sheets): Promise<void> {
+  // Look up the workbook's existing tabs; create Coordination if missing.
+  const meta = await client.spreadsheets.get({ spreadsheetId: _spreadsheetId! });
+  const exists = (meta.data.sheets ?? []).some(
+    (s) => s.properties && s.properties.title === _coordTab
+  );
+  if (!exists) {
+    await client.spreadsheets.batchUpdate({
+      spreadsheetId: _spreadsheetId!,
+      requestBody: {
+        requests: [{ addSheet: { properties: { title: _coordTab } } }],
+      },
+    });
+    logger.info('Created Sheets tab', { tab: _coordTab });
+  }
+  // Headers: if row 1 is blank, write them.
+  const head = await client.spreadsheets.values.get({
+    spreadsheetId: _spreadsheetId!,
+    range: `${_coordTab}!A1:P1`,
+  });
+  if (!head.data.values || head.data.values.length === 0 || head.data.values[0].length === 0) {
+    await client.spreadsheets.values.update({
+      spreadsheetId: _spreadsheetId!,
+      range: `${_coordTab}!A1`,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: { values: [COORD_COLUMNS] },
+    });
+    logger.info('Wrote Coordination headers', { tab: _coordTab });
+  }
+}
+
+export const COORDINATION_COLUMNS = COORD_COLUMNS;

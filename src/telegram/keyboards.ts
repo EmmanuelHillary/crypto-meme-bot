@@ -75,3 +75,29 @@ export function alertKeyboard(args: {
     ],
   };
 }
+
+/**
+ * Buttons attached to a Phase D coordination alert.
+ *
+ * Action prefixes:
+ *   coord:watch:<tokenAddress>:<alertId>   -> add to watched_tokens
+ *   coord:mute                              -> mute coord alerts for 24h
+ */
+export function coordinationKeyboard(args: {
+  tokenAddress: string;
+  alertId: number;
+}): InlineKeyboard {
+  return {
+    inline_keyboard: [
+      [
+        { text: '📈 DexScreener', url: `https://dexscreener.com/solana/${args.tokenAddress}` },
+        { text: '🔍 Rugcheck', url: `https://rugcheck.xyz/tokens/${args.tokenAddress}` },
+        { text: '🗺 Bubblemaps', url: `https://app.bubblemaps.io/sol/token/${args.tokenAddress}` },
+      ],
+      [
+        { text: '👀 Watch Token', callback_data: `coord:watch:${args.tokenAddress}:${args.alertId}` },
+        { text: '🔕 Mute Coordination Alerts (24h)', callback_data: 'coord:mute' },
+      ],
+    ],
+  };
+}

@@ -17,7 +17,7 @@ import fs from 'fs';
 
 let _db: DB | null = null;
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const MIGRATIONS: string[] = [
   // v1: initial schema
@@ -112,6 +112,70 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_alerts_wallet_token
     ON alerts(wallet_address, token_address, fired_at);
   `,
+
+  // v3: Phase D — KOL coordination detection.
+  //
+  //   tracked_wallets.category       'trader' | 'kol' — drives dispatch behaviour
+  //   tracked_wallets.last_active_at  unix ms — used to enforce KOL freshness
+  //
+  // New tables:
+  //   token_allocations    every "didn't-buy" SPL receipt by a KOL wallet
+  //   coordination_alerts  fired when N+ KOLs receive the same token in window
+  //   watched_tokens       follow-on tracking after user taps "Watch Token"
+  `
+  ALTER TABLE tracked_wallets ADD COLUMN category TEXT NOT NULL DEFAULT 'trader';
+  ALTER TABLE tracked_wallets ADD COLUMN last_active_at INTEGER;
+
+  CREATE TABLE IF NOT EXISTS token_allocations (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    wallet_address           TEXT NOT NULL,
+    token_address            TEXT NOT NULL,
+    token_symbol             TEXT,
+    token_name               TEXT,
+    amount                   REAL NOT NULL,
+    signature                TEXT NOT NULL,
+    received_at              INTEGER NOT NULL,
+    source_address           TEXT,
+    coordination_alert_fired INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_allocations_token_time
+    ON token_allocations(token_address, received_at);
+  CREATE INDEX IF NOT EXISTS idx_allocations_wallet
+    ON token_allocations(wallet_address, received_at DESC);
+  -- Same (wallet, signature) tuple should never be recorded twice — dedup
+  -- against webhook redelivery and replays from test-webhook.js.
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_allocations_wallet_sig
+    ON token_allocations(wallet_address, signature);
+
+  CREATE TABLE IF NOT EXISTS coordination_alerts (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_address     TEXT NOT NULL,
+    token_symbol      TEXT,
+    wallet_count      INTEGER NOT NULL,
+    wallets_involved  TEXT NOT NULL,        -- JSON array of addresses
+    first_receipt_at  INTEGER NOT NULL,
+    last_receipt_at   INTEGER NOT NULL,
+    signature         TEXT UNIQUE NOT NULL, -- 'coord:<token>:<window_start>'
+    fired_at          INTEGER NOT NULL,
+    sheets_logged     INTEGER NOT NULL DEFAULT 0,
+    sheets_row        INTEGER,
+    muted_until       INTEGER               -- epoch ms; null = not muted
+  );
+  CREATE INDEX IF NOT EXISTS idx_coord_token_time
+    ON coordination_alerts(token_address, fired_at DESC);
+
+  CREATE TABLE IF NOT EXISTS watched_tokens (
+    token_address          TEXT PRIMARY KEY,
+    token_symbol           TEXT,
+    watched_since          INTEGER NOT NULL,
+    coordination_alert_id  INTEGER,
+    expires_at             INTEGER NOT NULL,
+    initial_market_cap     REAL,
+    highest_mc_seen        REAL,
+    thresholds_hit         TEXT NOT NULL DEFAULT '[]'  -- JSON array of multipliers already alerted
+  );
+  CREATE INDEX IF NOT EXISTS idx_watched_expires ON watched_tokens(expires_at);
+  `,
 ];
 
 // ---------------------------------------------------------------------------
@@ -184,6 +248,47 @@ export interface TrackedWalletRow {
   notes: string | null;
   added_at: number;
   active: number;
+  category: 'trader' | 'kol';
+  last_active_at: number | null;
+}
+
+export interface TokenAllocationRow {
+  id: number;
+  wallet_address: string;
+  token_address: string;
+  token_symbol: string | null;
+  token_name: string | null;
+  amount: number;
+  signature: string;
+  received_at: number;
+  source_address: string | null;
+  coordination_alert_fired: number;
+}
+
+export interface CoordinationAlertRow {
+  id: number;
+  token_address: string;
+  token_symbol: string | null;
+  wallet_count: number;
+  wallets_involved: string; // JSON
+  first_receipt_at: number;
+  last_receipt_at: number;
+  signature: string;
+  fired_at: number;
+  sheets_logged: number;
+  sheets_row: number | null;
+  muted_until: number | null;
+}
+
+export interface WatchedTokenRow {
+  token_address: string;
+  token_symbol: string | null;
+  watched_since: number;
+  coordination_alert_id: number | null;
+  expires_at: number;
+  initial_market_cap: number | null;
+  highest_mc_seen: number | null;
+  thresholds_hit: string; // JSON array
 }
 
 export interface AlertRow {

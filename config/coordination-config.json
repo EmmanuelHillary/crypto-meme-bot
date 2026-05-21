@@ -1,0 +1,11 @@
+{
+  "windowHours": 4,
+  "minWalletThreshold": 3,
+  "ignoreSmallReceipts": true,
+  "minReceiptUsdValue": 50,
+  "kolFreshnessRequiredDays": 30,
+  "watchDurationHours": 48,
+  "mcThresholdMultipliers": [2, 5, 10],
+  "mcPollIntervalMinutes": 5,
+  "muteAlertsHours": 24
+}

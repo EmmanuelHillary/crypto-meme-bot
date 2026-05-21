@@ -1,75 +1,118 @@
 /**
- * Alert dispatcher — the heart of Phase C.
+ * Alert dispatcher (Phase C base + Phase D KOL routing).
  *
- * For each NormalizedSwap from the webhook parser:
- *   1. Dedup by signature (alerts.signature has UNIQUE constraint).
- *   2. Honor global /pause and per-wallet pause (active = 0).
- *   3. Pull token metadata (60s cache).
- *   4. For SELLs: compute realized PnL on this token from prior alert rows.
- *   5. Compute USD value of the swap leg via the current SOL price.
- *   6. Format the alert text + attach inline keyboard.
- *   7. Broadcast to all authorized chats.
- *   8. Append to Google Sheets.
- *   9. INSERT the alert row (including sheets_row for later note edits).
+ * Routing matrix:
  *
- * Per-wallet PnL on sells:
- *   We only have what we've seen since the wallet started being tracked
- *   (the `alerts` table). Wallets that bought a token BEFORE being added
- *   won't have a computable PnL for the first sells — we just omit the
- *   PnL block.
+ *   wallet.category = 'trader'
+ *     BUY  swap     → alert (existing Phase C flow)
+ *     SELL swap     → alert + sheets row + realized-PnL line
+ *     receipt       → ignore (KOLs only)
+ *
+ *   wallet.category = 'kol'
+ *     BUY  swap     → SUPPRESS (KOL buys are own positions, not allocation supply)
+ *     SELL swap     → alert; if token is in watched_tokens, additionally fire
+ *                     a KOL exit alert
+ *     receipt       → record in token_allocations; run coordination check;
+ *                     optionally fire a single-receipt info alert; if token
+ *                     is watched, fire escalation
+ *
+ * All dispatches honour:
+ *   - global pause toggle (`alerts_paused` in bot_state)
+ *   - per-wallet active flag (active=0 suppresses alerts but keeps the
+ *     wallet on the Helius subscription)
+ *   - signature-level dedup against the `alerts` table for swaps and against
+ *     (wallet, signature) in `token_allocations` for receipts
+ *
+ * Every webhook also bumps `tracked_wallets.last_active_at` so the KOL
+ * freshness filter works.
  */
 
 import { logger } from '../utils/logger';
-import { getDb, getState } from '../db';
+import { getDb, getState, type TrackedWalletRow } from '../db';
 import { getBot } from '../telegram/bot';
-import { formatAlert } from '../telegram/formatters';
-import { alertKeyboard } from '../telegram/keyboards';
+import {
+  formatAlert,
+  formatReceiptAlert,
+  formatCoordinationAlert,
+  formatKolExitAlert,
+  formatEscalationAlert,
+} from '../telegram/formatters';
+import { alertKeyboard, coordinationKeyboard } from '../telegram/keyboards';
 import { getTokenInfo } from '../metadata/token';
 import { getSolUsdAt } from '../metadata/price';
-import { parseHeliusBatch, type NormalizedSwap } from '../webhook/parser';
+import {
+  parseHeliusBatch,
+  type NormalizedSwap,
+  type NormalizedReceipt,
+} from '../webhook/parser';
 import type { HeliusEnhancedTx } from '../utils/helius';
-import { getWallet, getActiveAddresses, getWalletMap } from './wallets';
-import { appendAlertRow } from '../journal/sheets';
+import {
+  getActiveAddresses,
+  getWalletMap,
+  bumpLastActive,
+} from './wallets';
+import { appendAlertRow, appendCoordinationRow } from '../journal/sheets';
 import type { AppConfig } from '../config';
+import { recordReceipt, checkCoordination, type CoordinationSignal } from '../coordination/detector';
+import {
+  isTokenWatched,
+  noteEscalation,
+} from '../coordination/watcher';
 
 let _config: AppConfig | null = null;
-/** Cache of authorized chat IDs — populated by initAlerts. */
 let _authorizedChatIds: number[] = [];
+let _ignoredMints: Set<string> = new Set();
 
 export function initAlerts(config: AppConfig): void {
   _config = config;
   _authorizedChatIds = config.telegram.authorizedChatIds.slice();
+  _ignoredMints = new Set(config.ignoredTokens.map((t) => t.mint));
 }
 
-/**
- * Entry point called by the Express webhook receiver.
- * Returns the number of alerts actually dispatched (after dedup + filters).
- */
+/** Entry point used by the Express webhook receiver. */
 export async function dispatchAlerts(payload: HeliusEnhancedTx[]): Promise<number> {
   if (!_config) throw new Error('initAlerts(config) must be called before dispatchAlerts');
 
-  // Snapshot the tracked wallet set (fresh each call — cheap SQLite hit).
-  const trackedSet = new Set(getActiveAddresses());
-  // Include paused wallets in the set so they still get parsed (so we can
-  // log "muted" decisions) — actually, simpler: only parse active wallets.
-  // Paused wallets are still in the Helius subscription but we just drop.
-  for (const addr of getAllPausedAddresses()) trackedSet.add(addr);
+  // Snapshot the tracked wallet set (active + paused — paused wallets stay
+  // subscribed so we can re-enable instantly).
+  const allAddresses = new Set<string>(getActiveAddresses());
+  for (const addr of getAllPausedAddresses()) allAddresses.add(addr);
 
-  const swaps = parseHeliusBatch(payload, trackedSet);
-  if (swaps.length === 0) return 0;
+  const { swaps, receipts } = parseHeliusBatch(payload, allAddresses, _ignoredMints);
+  if (swaps.length === 0 && receipts.length === 0) return 0;
 
   const walletMap = getWalletMap();
   const globalPaused = getState('alerts_paused') === '1';
 
+  // Bump last_active_at for every wallet we observed this batch.
+  const touched = new Set<string>();
+  for (const s of swaps) touched.add(s.walletAddress);
+  for (const r of receipts) touched.add(r.walletAddress);
+  if (touched.size > 0) bumpLastActive(touched, Date.now());
+
   let dispatched = 0;
-  for (const s of swaps) {
+  for (const swap of swaps) {
     try {
-      const fired = await dispatchOne(s, walletMap, globalPaused);
+      const w = walletMap.get(swap.walletAddress);
+      if (!w) continue;
+      const fired = await dispatchSwap(swap, w, globalPaused);
       if (fired) dispatched += 1;
     } catch (err) {
-      logger.error('alert dispatch failed', {
-        signature: s.signature,
-        wallet: s.walletAddress,
+      logger.error('swap dispatch failed', {
+        signature: swap.signature,
+        error: (err as Error).message,
+      });
+    }
+  }
+  for (const receipt of receipts) {
+    try {
+      const w = walletMap.get(receipt.walletAddress);
+      if (!w) continue;
+      const fired = await dispatchReceipt(receipt, w, globalPaused);
+      if (fired) dispatched += 1;
+    } catch (err) {
+      logger.error('receipt dispatch failed', {
+        signature: receipt.signature,
         error: (err as Error).message,
       });
     }
@@ -77,51 +120,40 @@ export async function dispatchAlerts(payload: HeliusEnhancedTx[]): Promise<numbe
   return dispatched;
 }
 
-async function dispatchOne(
+// ---------------------------------------------------------------------------
+// Swap path (trader BUY/SELL + KOL SELL)
+// ---------------------------------------------------------------------------
+
+async function dispatchSwap(
   swap: NormalizedSwap,
-  walletMap: Map<string, ReturnType<typeof getWallet>>,
+  wallet: TrackedWalletRow,
   globalPaused: boolean
 ): Promise<boolean> {
-  const wallet = walletMap.get(swap.walletAddress);
-  if (!wallet) {
-    logger.debug('alert: wallet no longer tracked', { wallet: swap.walletAddress });
+  // Phase D rule: KOL buys aren't real positions.
+  if (wallet.category === 'kol' && swap.action === 'BUY') {
+    logger.debug('alert: suppressed KOL buy', {
+      wallet: wallet.address,
+      signature: swap.signature,
+    });
     return false;
   }
 
-  // Dedup: signature is UNIQUE in alerts.
-  if (isAlreadyAlerted(swap.signature)) {
-    logger.debug('alert: duplicate signature, skipping', { signature: swap.signature });
-    return false;
-  }
+  if (isAlreadyAlerted(swap.signature)) return false;
+  if (globalPaused) return false;
+  if (wallet.active !== 1) return false;
 
-  // Honor pause flags.
-  if (globalPaused) {
-    logger.debug('alert: globally paused, suppressing', { signature: swap.signature });
-    // Still record so /recent reflects activity? Spec says /pause silences alerts.
-    // We log but don't insert — keeps /recent showing only what was sent.
-    return false;
-  }
-  if (wallet.active !== 1) {
-    logger.debug('alert: wallet paused, suppressing', { wallet: wallet.address });
-    return false;
-  }
-
-  // Metadata + current SOL price for USD conversion.
   const [tokenInfo, solPriceNow] = await Promise.all([
     safeMetadata(swap.tokenMint),
     safeSolPrice(),
   ]);
-
   const usdValue = solPriceNow !== null ? swap.solAmount * solPriceNow : null;
 
-  // SELL: try to compute realized PnL from prior alerts.
   let realizedPnl: { pnlUsd: number; pnlPct: number; holdSeconds: number } | undefined;
   if (swap.action === 'SELL') {
     const pnl = await computeSellPnl(swap, solPriceNow);
     if (pnl) realizedPnl = pnl;
   }
 
-  // Build message + keyboard.
   const text = formatAlert({
     action: swap.action,
     walletNickname: wallet.nickname,
@@ -142,11 +174,8 @@ async function dispatchOne(
     tokenAddress: swap.tokenMint,
     signature: swap.signature,
   });
+  await broadcast(text, keyboard);
 
-  // Broadcast.
-  await broadcastAlert(text, keyboard);
-
-  // Google Sheets (best-effort — failure here shouldn't block alert).
   let sheetsRow: number | null = null;
   try {
     sheetsRow = await appendAlertRow({
@@ -170,24 +199,195 @@ async function dispatchOne(
       gmgnLink: `https://gmgn.ai/sol/address/${wallet.address}`,
     });
   } catch (err) {
-    logger.warn('Sheets append failed; alert still sent', {
-      signature: swap.signature,
-      error: (err as Error).message,
+    logger.warn('Sheets append failed', { error: (err as Error).message });
+  }
+
+  insertAlert(swap, tokenInfo.symbol, usdValue, sheetsRow);
+
+  // Phase D: KOL exit on a watched token → fire a second, distinct alert.
+  if (
+    wallet.category === 'kol' &&
+    swap.action === 'SELL' &&
+    isTokenWatched(swap.tokenMint)
+  ) {
+    const exitText = formatKolExitAlert({
+      walletNickname: wallet.nickname,
+      walletAddress: wallet.address,
+      tokenSymbol: tokenInfo.symbol,
+      tokenAddress: swap.tokenMint,
+      solAmount: swap.solAmount,
+      usdValue,
+      blockTime: swap.blockTime,
+    });
+    await broadcast(exitText);
+    logger.info('KOL exit alert fired', {
+      wallet: wallet.nickname,
+      token: tokenInfo.symbol ?? swap.tokenMint.slice(0, 8),
     });
   }
 
-  // Persist (after broadcast so the dedup record always reflects a sent alert).
-  insertAlert(swap, tokenInfo.symbol, usdValue, sheetsRow);
-
   logger.info('alert dispatched', {
     wallet: wallet.nickname,
+    category: wallet.category,
     action: swap.action,
     token: tokenInfo.symbol ?? swap.tokenMint.slice(0, 8),
-    sol: swap.solAmount.toFixed(4),
-    usd: usdValue?.toFixed(2),
-    sheetsRow,
   });
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Receipt path (KOL only)
+// ---------------------------------------------------------------------------
+
+async function dispatchReceipt(
+  receipt: NormalizedReceipt,
+  wallet: TrackedWalletRow,
+  globalPaused: boolean
+): Promise<boolean> {
+  if (wallet.category !== 'kol') return false;
+  if (wallet.active !== 1) return false;
+
+  const meta = await safeMetadata(receipt.tokenMint);
+  const isNew = recordReceipt({
+    receipt,
+    tokenSymbol: meta.symbol,
+    tokenName: meta.name,
+  });
+  if (!isNew) return false; // already recorded — webhook redelivery
+
+  // Optional small-receipt filter: skip when token has known MC and the
+  // received amount is worth < minReceiptUsdValue (mostly catches dust).
+  const cfg = _config!.coordination;
+  if (cfg.ignoreSmallReceipts && meta.priceUsd && meta.priceUsd > 0) {
+    const usd = receipt.tokenAmount * meta.priceUsd;
+    if (usd < cfg.minReceiptUsdValue) {
+      logger.debug('receipt: under minReceiptUsdValue, suppressing alert', {
+        signature: receipt.signature,
+        usd,
+      });
+      // Still let the coordination detector see it (it's recorded in DB).
+      return await runCoordinationCheck(receipt, meta.symbol);
+    }
+  }
+
+  if (!globalPaused) {
+    const text = formatReceiptAlert({
+      walletNickname: wallet.nickname,
+      walletAddress: wallet.address,
+      tokenName: meta.name,
+      tokenSymbol: meta.symbol,
+      tokenAddress: receipt.tokenMint,
+      amount: receipt.tokenAmount,
+      fromAddress: receipt.fromAddress,
+      blockTime: receipt.blockTime,
+    });
+    const keyboard = alertKeyboard({
+      walletAddress: wallet.address,
+      tokenAddress: receipt.tokenMint,
+      signature: receipt.signature,
+    });
+    await broadcast(text, keyboard);
+  }
+
+  // Escalation on watched tokens — surface that the coordination is growing.
+  if (isTokenWatched(receipt.tokenMint)) {
+    const { totalCount, spanSeconds, newCount } = noteEscalation(
+      receipt.tokenMint,
+      receipt.blockTime * 1000
+    );
+    if (totalCount > 0) {
+      await broadcast(
+        formatEscalationAlert({
+          tokenSymbol: meta.symbol,
+          tokenAddress: receipt.tokenMint,
+          newCount,
+          totalCount,
+          spanSeconds,
+        })
+      );
+    }
+  }
+
+  return await runCoordinationCheck(receipt, meta.symbol);
+}
+
+async function runCoordinationCheck(
+  receipt: NormalizedReceipt,
+  tokenSymbol: string | null
+): Promise<boolean> {
+  const sig = checkCoordination({
+    tokenAddress: receipt.tokenMint,
+    config: _config!.coordination,
+  });
+  if (!sig) return true; // receipt was recorded but no coord alert yet
+  await dispatchCoordinationAlert(sig);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Coordination alert dispatch
+// ---------------------------------------------------------------------------
+
+export async function dispatchCoordinationAlert(sig: CoordinationSignal): Promise<void> {
+  const meta = await safeMetadata(sig.tokenAddress);
+  const walletMap = getWalletMap();
+
+  const walletLines = sig.walletAddresses.map((addr) => {
+    const w = walletMap.get(addr);
+    if (!w) return shortAddrPlain(addr);
+    const tw = parseTwitter(w.notes);
+    return `${tw ? `${tw} ` : ''}(${w.nickname})`;
+  });
+
+  const text = formatCoordinationAlert({
+    tokenSymbol: meta.symbol,
+    tokenName: meta.name,
+    tokenAddress: sig.tokenAddress,
+    marketCapUsd: meta.marketCapUsd,
+    liquidityUsd: meta.liquidityUsd,
+    tokenAgeSeconds: null,
+    walletCount: sig.walletCount,
+    walletLines,
+    firstReceiptAt: sig.firstReceiptAt,
+    lastReceiptAt: sig.lastReceiptAt,
+    displayTimezone: _config!.runtime.displayTimezone,
+  });
+  const keyboard = coordinationKeyboard({
+    tokenAddress: sig.tokenAddress,
+    alertId: sig.alertId,
+  });
+  await broadcast(text, keyboard);
+
+  // Sheets row for the Coordination tab.
+  try {
+    const row = await appendCoordinationRow({
+      timestampIso: new Date().toISOString(),
+      tokenSymbol: meta.symbol,
+      tokenName: meta.name,
+      tokenAddress: sig.tokenAddress,
+      marketCapUsd: meta.marketCapUsd,
+      liquidityUsd: meta.liquidityUsd,
+      walletCount: sig.walletCount,
+      wallets: walletLines.join(' | '),
+      windowStartIso: new Date(sig.firstReceiptAt).toISOString(),
+      windowEndIso: new Date(sig.lastReceiptAt).toISOString(),
+      dexscreenerLink: `https://dexscreener.com/solana/${sig.tokenAddress}`,
+      rugcheckLink: `https://rugcheck.xyz/tokens/${sig.tokenAddress}`,
+      bubblemapsLink: `https://app.bubblemaps.io/sol/token/${sig.tokenAddress}`,
+    });
+    if (row !== null) {
+      getDb()
+        .prepare(`UPDATE coordination_alerts SET sheets_logged = 1, sheets_row = ? WHERE id = ?`)
+        .run(row, sig.alertId);
+    }
+  } catch (err) {
+    logger.warn('Coordination Sheets append failed', { error: (err as Error).message });
+  }
+
+  logger.info('coordination alert dispatched', {
+    token: meta.symbol ?? sig.tokenAddress.slice(0, 8),
+    wallets: sig.walletCount,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +429,6 @@ function insertAlert(
         swap.tokenAmount
       );
   } catch (err) {
-    // UNIQUE constraint -> a competing webhook redelivery beat us. Fine.
     logger.debug('alerts insert race or duplicate', {
       signature: swap.signature,
       error: (err as Error).message,
@@ -241,7 +440,7 @@ async function safeMetadata(mint: string) {
   try {
     return await getTokenInfo(mint);
   } catch (err) {
-    logger.warn('token metadata lookup failed; using placeholders', {
+    logger.warn('metadata lookup failed; placeholders', {
       mint,
       error: (err as Error).message,
     });
@@ -258,11 +457,7 @@ async function safeMetadata(mint: string) {
 }
 
 async function safeSolPrice(): Promise<number | null> {
-  try {
-    return await getSolUsdAt(Math.floor(Date.now() / 1000));
-  } catch {
-    return null;
-  }
+  try { return await getSolUsdAt(Math.floor(Date.now() / 1000)); } catch { return null; }
 }
 
 interface PriorRow {
@@ -272,12 +467,6 @@ interface PriorRow {
   fired_at: number;
 }
 
-/**
- * Average-cost PnL for the wallet's prior position in this token.
- *
- * Returns null when there are no prior BUY alerts (e.g. the wallet bought
- * before we started tracking it).
- */
 async function computeSellPnl(
   swap: NormalizedSwap,
   solPriceNow: number | null
@@ -285,15 +474,13 @@ async function computeSellPnl(
   const rows = getDb()
     .prepare<[string, string], PriorRow>(
       `SELECT action, sol_amount, token_amount, fired_at
-       FROM alerts
-       WHERE wallet_address = ? AND token_address = ?
+       FROM alerts WHERE wallet_address = ? AND token_address = ?
        ORDER BY fired_at ASC`
     )
     .all(swap.walletAddress, swap.tokenMint);
 
   let boughtSol = 0;
   let boughtTokens = 0;
-  let soldTokens = 0;
   let firstBuyAt: number | null = null;
   for (const r of rows) {
     if (!Number.isFinite(r.sol_amount) || !Number.isFinite(r.token_amount)) continue;
@@ -301,8 +488,6 @@ async function computeSellPnl(
       boughtSol += r.sol_amount ?? 0;
       boughtTokens += r.token_amount ?? 0;
       if (firstBuyAt === null) firstBuyAt = r.fired_at;
-    } else {
-      soldTokens += r.token_amount ?? 0;
     }
   }
 
@@ -330,21 +515,16 @@ function formatHold(seconds: number): string {
 
 function getAllPausedAddresses(): string[] {
   return getDb()
-    .prepare<[], { address: string }>(
-      `SELECT address FROM tracked_wallets WHERE active = 0`
-    )
+    .prepare<[], { address: string }>(`SELECT address FROM tracked_wallets WHERE active = 0`)
     .all()
     .map((r) => r.address);
 }
 
-async function broadcastAlert(
-  text: string,
-  keyboard: ReturnType<typeof alertKeyboard>
-): Promise<void> {
+async function broadcast(text: string, keyboard?: ReturnType<typeof alertKeyboard>): Promise<void> {
   const bot = getBot();
   for (const chatId of _authorizedChatIds) {
     try {
-      await bot.sendMessage(chatId, text, { reply_markup: keyboard });
+      await bot.sendMessage(chatId, text, keyboard ? { reply_markup: keyboard } : {});
     } catch (err) {
       logger.warn('alert delivery failed for chat', {
         chatId,
@@ -354,10 +534,20 @@ async function broadcastAlert(
   }
 }
 
-/**
- * Public helper used by /recent — looks up the last N alerts plus their
- * wallet nicknames so the formatter can render them.
- */
+function parseTwitter(notes: string | null): string | null {
+  if (!notes) return null;
+  const m = /twitter:(@?\S+)/i.exec(notes);
+  return m ? (m[1].startsWith('@') ? m[1] : `@${m[1]}`) : null;
+}
+
+function shortAddrPlain(s: string): string {
+  return s.length > 10 ? `${s.slice(0, 4)}...${s.slice(-4)}` : s;
+}
+
+// ---------------------------------------------------------------------------
+// Lookups used by Telegram /recent and the note-callback handler
+// ---------------------------------------------------------------------------
+
 export function getRecentAlerts(limit: number): Array<{
   id: number;
   signature: string;
@@ -388,7 +578,6 @@ export function getRecentAlerts(limit: number): Array<{
     .all(Math.max(1, Math.min(50, limit)));
 }
 
-/** Look up an alert row by signature (for "Add note" callback). */
 export function getAlertBySignature(signature: string): {
   id: number;
   wallet_address: string;

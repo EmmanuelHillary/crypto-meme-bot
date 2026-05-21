@@ -16,6 +16,8 @@ import type { AppConfig } from '../config';
 
 const birdeyeLimiter = new RateLimiter({ tokensPerSecond: 0.8, burst: 2 });
 const jupLimiter = new RateLimiter({ tokensPerSecond: 2, burst: 4 });
+// DexScreener allows ~300 req/min on this endpoint; stay well under it.
+const dexLimiter = new RateLimiter({ tokensPerSecond: 1, burst: 2 });
 
 let _birdeyeKey: string | null = null;
 
@@ -30,7 +32,7 @@ export interface TokenInfo {
   priceUsd: number | null;
   marketCapUsd: number | null;
   liquidityUsd: number | null;
-  source: 'birdeye' | 'jupiter' | 'unknown';
+  source: 'birdeye' | 'jupiter' | 'dexscreener' | 'unknown';
 }
 
 interface CacheEntry {
@@ -72,6 +74,43 @@ export async function getTokenInfo(mint: string): Promise<TokenInfo> {
       info = await fetchJupiter(mint);
     } catch (err) {
       logger.warn('Jupiter token lookup failed', {
+        mint,
+        error: (err as Error).message,
+      });
+    }
+  }
+
+  // Market cap is the field most likely to be missing: Birdeye omits `mc` on
+  // lower plans, and Jupiter never returns it. DexScreener fills MC (plus price
+  // and liquidity) with no API key. Only call it when MC is still absent so we
+  // don't add a request to every lookup. Without this, the watcher's
+  // MC-threshold poller skips the token (it bails on null MC) and the
+  // alert MC/liquidity lines render as N/A.
+  if (!info || info.marketCapUsd === null) {
+    try {
+      const dx = await fetchDexScreener(mint);
+      if (dx) {
+        if (!info) {
+          info = {
+            mint,
+            name: dx.name ?? null,
+            symbol: dx.symbol ?? null,
+            priceUsd: dx.priceUsd ?? null,
+            marketCapUsd: dx.marketCapUsd ?? null,
+            liquidityUsd: dx.liquidityUsd ?? null,
+            source: 'dexscreener',
+          };
+        } else {
+          // Keep the primary source's fields; only fill the gaps.
+          info.marketCapUsd = info.marketCapUsd ?? dx.marketCapUsd ?? null;
+          info.priceUsd = info.priceUsd ?? dx.priceUsd ?? null;
+          info.liquidityUsd = info.liquidityUsd ?? dx.liquidityUsd ?? null;
+          info.name = info.name ?? dx.name ?? null;
+          info.symbol = info.symbol ?? dx.symbol ?? null;
+        }
+      }
+    } catch (err) {
+      logger.warn('DexScreener token lookup failed', {
         mint,
         error: (err as Error).message,
       });
@@ -146,5 +185,60 @@ async function fetchJupiter(mint: string): Promise<TokenInfo | null> {
       };
     },
     { label: 'jupiter.token' }
+  );
+}
+
+/**
+ * DexScreener — keyless market-cap / price / liquidity source. Returns the
+ * fields it can fill; the caller merges them into whatever Birdeye/Jupiter
+ * already produced. A mint can trade in many pools, so we use the pair with
+ * the deepest USD liquidity as the most representative price + market cap.
+ *
+ * Note: DexScreener returns several numbers (priceUsd) as strings; coerce them.
+ * `marketCap` is the circulating-supply MC; `fdv` (fully-diluted) is a sane
+ * fallback when marketCap is absent — common for fresh meme launches.
+ */
+async function fetchDexScreener(mint: string): Promise<Partial<TokenInfo> | null> {
+  await dexLimiter.acquire();
+  return withRetry(
+    async () => {
+      const res = await axios.get(
+        `https://api.dexscreener.com/latest/dex/tokens/${mint}`,
+        {
+          timeout: 10_000,
+          validateStatus: (s) => s === 200 || s === 404,
+        }
+      );
+      if (res.status === 404) return null;
+      const pairs = res.data?.pairs;
+      if (!Array.isArray(pairs) || pairs.length === 0) return null;
+
+      const solPairs = pairs.filter((p) => p && p.chainId === 'solana');
+      const candidates = solPairs.length > 0 ? solPairs : pairs;
+      const best = candidates
+        .slice()
+        .sort((a, b) => (b?.liquidity?.usd ?? 0) - (a?.liquidity?.usd ?? 0))[0];
+      if (!best) return null;
+
+      const price = best.priceUsd != null ? Number(best.priceUsd) : null;
+      const mc =
+        typeof best.marketCap === 'number'
+          ? best.marketCap
+          : typeof best.fdv === 'number'
+            ? best.fdv
+            : null;
+      const liq =
+        typeof best.liquidity?.usd === 'number' ? best.liquidity.usd : null;
+
+      return {
+        name: best.baseToken?.name ?? null,
+        symbol: best.baseToken?.symbol ?? null,
+        priceUsd: price !== null && Number.isFinite(price) ? price : null,
+        marketCapUsd: mc,
+        liquidityUsd: liq,
+        source: 'dexscreener' as const,
+      };
+    },
+    { label: 'dexscreener.tokens' }
   );
 }

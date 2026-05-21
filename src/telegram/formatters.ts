@@ -47,6 +47,16 @@ export function formatHelp(): string {
     '`/resume` — re-enable all alerts',
     '`/recent [N]` — last N alerts',
     '',
+    '_KOL & coordination (Phase D)_',
+    '`/addkol <addr> <nick> [@twitter]` — add KOL wallet',
+    '`/kols` — list KOL wallets',
+    '`/removekol <addr>` — remove KOL',
+    '`/identifykol <addr>` — KOL fingerprint check',
+    '`/coordhistory [days]` — recent coordination alerts',
+    '`/watched` — currently watched tokens',
+    '`/unwatch <token>` — stop watching a token',
+    '`/mutecoord [hours]` — mute coordination alerts',
+    '',
     '_Admin_',
     '`/syncwebhook` — re-register Helius webhook',
     '`/sheetstest` — write a test row to Google Sheets',
@@ -259,22 +269,300 @@ function formatDuration(seconds: number): string {
 // ---------------------------------------------------------------------------
 
 export function formatTrackedWallets(
-  rows: Array<{ address: string; nickname: string; active: number; added_at: number; notes: string | null }>,
+  rows: Array<{
+    address: string;
+    nickname: string;
+    active: number;
+    added_at: number;
+    notes: string | null;
+    category?: 'trader' | 'kol';
+  }>,
   tz: string
 ): string {
-  if (rows.length === 0) return 'No wallets tracked yet. Use `/addwallet <address> <nickname>` to add one.';
+  if (rows.length === 0) return 'No wallets tracked yet. Use `/addwallet <address> <nickname>` (or `/addkol`) to add one.';
   const lines: string[] = [`*Tracked wallets* (${rows.length})`, ''];
   for (const w of rows) {
     const status = w.active === 1 ? '🟢' : '⏸';
+    const badge = w.category === 'kol' ? ' 🎤' : ' 👤';
     lines.push(
-      `${status} *${escapeMd(w.nickname)}* \`${shortenAddress(w.address)}\` — added ${formatLocal(w.added_at, tz)}`
+      `${status}${badge} *${escapeMd(w.nickname)}* \`${shortenAddress(w.address)}\` — added ${formatLocal(w.added_at, tz)}`
     );
     if (w.notes) lines.push(`   _${escapeMd(w.notes)}_`);
   }
   lines.push('');
-  lines.push('🟢 active   ⏸ paused');
+  lines.push('🟢 active   ⏸ paused   👤 trader   🎤 KOL');
   return lines.join('\n');
 }
+
+// ---------------------------------------------------------------------------
+// Phase D — coordination + receipt + identifykol formatters
+// ---------------------------------------------------------------------------
+
+export interface CoordinationAlertArgs {
+  tokenSymbol: string | null;
+  tokenName: string | null;
+  tokenAddress: string;
+  marketCapUsd: number | null;
+  liquidityUsd: number | null;
+  tokenAgeSeconds: number | null;
+  walletCount: number;
+  walletLines: string[]; // one line per KOL: "@handle (nickname)"
+  firstReceiptAt: number; // unix ms
+  lastReceiptAt: number;
+  displayTimezone: string;
+}
+
+export function formatCoordinationAlert(a: CoordinationAlertArgs): string {
+  const lines: string[] = [];
+  lines.push('🚨 KOL COORDINATION DETECTED');
+  lines.push('');
+  lines.push(`Token: ${tokenLabel(a.tokenSymbol)}${a.tokenName ? ` (${a.tokenName})` : ''}`);
+  lines.push(`Contract: ${shortenAddress(a.tokenAddress)}`);
+  lines.push(`Market Cap: ${formatBigUsd(a.marketCapUsd)}`);
+  lines.push(`Liquidity: ${formatBigUsd(a.liquidityUsd)}`);
+  if (a.tokenAgeSeconds !== null) {
+    lines.push(`Age: ${formatDuration(a.tokenAgeSeconds)}`);
+  }
+  lines.push('');
+  const spanSec = Math.max(0, Math.floor((a.lastReceiptAt - a.firstReceiptAt) / 1000));
+  lines.push(`📊 ${a.walletCount} KOL wallets received this token in the last ${formatDuration(spanSec)}:`);
+  for (const l of a.walletLines) lines.push(`- ${l}`);
+  lines.push('');
+  lines.push(
+    `Window: ${formatHm(a.firstReceiptAt, a.displayTimezone)} → ${formatHm(a.lastReceiptAt, a.displayTimezone)} (${a.displayTimezone.replace('Africa/', '')} time)`
+  );
+  return lines.join('\n');
+}
+
+export interface ReceiptAlertArgs {
+  walletNickname: string;
+  walletAddress: string;
+  tokenName: string | null;
+  tokenSymbol: string | null;
+  tokenAddress: string;
+  amount: number;
+  fromAddress: string | null;
+  blockTime: number;
+}
+
+export function formatReceiptAlert(a: ReceiptAlertArgs): string {
+  const lines: string[] = [];
+  lines.push('🎁 KOL RECEIPT');
+  lines.push('');
+  lines.push(`KOL: ${a.walletNickname} (${shortenAddress(a.walletAddress)})`);
+  lines.push(`Token: ${tokenLabel(a.tokenSymbol)}${a.tokenName ? ` (${a.tokenName})` : ''}`);
+  lines.push(`Contract: ${shortenAddress(a.tokenAddress)}`);
+  lines.push(`Amount: ${a.amount.toLocaleString()} tokens`);
+  if (a.fromAddress) lines.push(`From: ${shortenAddress(a.fromAddress)}`);
+  lines.push('');
+  lines.push(`⏰ ${formatRelativeTime(a.blockTime * 1000)}`);
+  return lines.join('\n');
+}
+
+export function formatKolExitAlert(a: {
+  walletNickname: string;
+  walletAddress: string;
+  tokenSymbol: string | null;
+  tokenAddress: string;
+  solAmount: number;
+  usdValue: number | null;
+  blockTime: number;
+}): string {
+  const lines: string[] = [];
+  lines.push('🚪 KOL EXIT — watched token');
+  lines.push('');
+  lines.push(`KOL: ${a.walletNickname} (${shortenAddress(a.walletAddress)})`);
+  lines.push(`Token: ${tokenLabel(a.tokenSymbol)}`);
+  lines.push(`Sold for: ${a.solAmount.toFixed(4)} SOL${a.usdValue !== null ? ` (${formatBigUsd(a.usdValue)})` : ''}`);
+  lines.push('');
+  lines.push('⚠️ Watched-token KOL exit. Consider taking profit.');
+  lines.push('');
+  lines.push(`⏰ ${formatRelativeTime(a.blockTime * 1000)}`);
+  return lines.join('\n');
+}
+
+export function formatEscalationAlert(a: {
+  tokenSymbol: string | null;
+  tokenAddress: string;
+  newCount: number;
+  totalCount: number;
+  spanSeconds: number;
+}): string {
+  return [
+    `📈 COORDINATION ESCALATING — ${tokenLabel(a.tokenSymbol)}`,
+    '',
+    `${a.newCount} more KOL${a.newCount === 1 ? '' : 's'} just received this token`,
+    `Total wallets now: ${a.totalCount} over ${formatDuration(a.spanSeconds)}`,
+    '',
+    `Contract: ${shortenAddress(a.tokenAddress)}`,
+  ].join('\n');
+}
+
+export function formatMcThresholdAlert(a: {
+  tokenSymbol: string | null;
+  tokenAddress: string;
+  multiplier: number;
+  initialMc: number;
+  currentMc: number;
+}): string {
+  return [
+    `🚀 ${a.multiplier}x — ${tokenLabel(a.tokenSymbol)}`,
+    '',
+    `Market cap: ${formatBigUsd(a.initialMc)} → ${formatBigUsd(a.currentMc)}`,
+    `Contract: ${shortenAddress(a.tokenAddress)}`,
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// /kols, /watched, /identifykol formatters
+// ---------------------------------------------------------------------------
+
+export function formatKolList(
+  rows: Array<{
+    address: string;
+    nickname: string;
+    notes: string | null;
+    last_active_at: number | null;
+    active: number;
+    added_at: number;
+  }>,
+  tz: string
+): string {
+  if (rows.length === 0) {
+    return 'No KOL wallets tracked yet. Use `/addkol <address> <nickname> [@twitter]`.';
+  }
+  const lines: string[] = [`*KOL wallets* (${rows.length})`, ''];
+  for (const w of rows) {
+    const status = w.active === 1 ? '🟢' : '⏸';
+    const tw = parseTwitterFromNotes(w.notes);
+    const last = w.last_active_at
+      ? formatRelativeTime(w.last_active_at)
+      : 'never';
+    lines.push(
+      `${status} *${escapeMd(w.nickname)}*${tw ? ` (${escapeMd(tw)})` : ''} \`${shortenAddress(w.address)}\``
+    );
+    lines.push(`   last active: ${last}   added: ${formatLocal(w.added_at, tz)}`);
+  }
+  return lines.join('\n');
+}
+
+export function formatWatchedTokens(
+  rows: Array<{
+    token_address: string;
+    token_symbol: string | null;
+    watched_since: number;
+    expires_at: number;
+    initial_market_cap: number | null;
+    highest_mc_seen: number | null;
+  }>,
+  tz: string
+): string {
+  if (rows.length === 0) return 'No watched tokens.';
+  const lines: string[] = [`*Watched tokens* (${rows.length})`, ''];
+  for (const w of rows) {
+    const remainingSec = Math.max(0, Math.floor((w.expires_at - Date.now()) / 1000));
+    lines.push(
+      `${tokenLabel(w.token_symbol)} \`${shortenAddress(w.token_address)}\` — expires in ${formatDuration(remainingSec)}`
+    );
+    if (w.initial_market_cap && w.highest_mc_seen) {
+      const x = w.highest_mc_seen / w.initial_market_cap;
+      lines.push(`   MC ${formatBigUsd(w.initial_market_cap)} → peak ${formatBigUsd(w.highest_mc_seen)}  (${x.toFixed(2)}x)`);
+    }
+    lines.push(`   started ${formatLocal(w.watched_since, tz)}`);
+  }
+  return lines.join('\n');
+}
+
+export function formatCoordHistory(
+  rows: Array<{
+    id: number;
+    token_address: string;
+    token_symbol: string | null;
+    wallet_count: number;
+    first_receipt_at: number;
+    last_receipt_at: number;
+    fired_at: number;
+  }>,
+  tz: string
+): string {
+  if (rows.length === 0) return 'No coordination alerts in that window.';
+  const lines: string[] = [`*Coordination history* (${rows.length})`, ''];
+  for (const r of rows) {
+    if (r.token_address === 'GLOBAL_MUTE') continue; // hide mute markers
+    const span = formatDuration(Math.floor((r.last_receipt_at - r.first_receipt_at) / 1000));
+    lines.push(
+      `${tokenLabel(r.token_symbol)} — *${r.wallet_count}* KOL${r.wallet_count === 1 ? '' : 's'}, span ${span}`
+    );
+    lines.push(
+      `   \`${shortenAddress(r.token_address)}\`  fired ${formatRelativeTime(r.fired_at)} (${formatLocal(r.fired_at, tz)})`
+    );
+  }
+  return lines.join('\n');
+}
+
+export interface IdentifyKolReport {
+  walletAddress: string;
+  totalUniqueTokens: number;
+  didntBuyCount: number;
+  didntBuyPct: number; // 0..1
+  swapTokenCount: number;
+  recentReceiptSamples: Array<{ symbol: string | null; amount: number }>;
+  verdict: 'kol' | 'suspicious' | 'trader';
+}
+
+export function formatIdentifyKol(r: IdentifyKolReport): string {
+  const verdictLine =
+    r.verdict === 'kol'
+      ? '🎯 Likely KOL / allocation wallet (>60% didn\'t-buy)'
+      : r.verdict === 'suspicious'
+      ? '⚠️ Suspicious — possible alt-wallet operator (30–60% didn\'t-buy)'
+      : '👤 Genuine trader (<30% didn\'t-buy)';
+  const lines: string[] = [];
+  const sep = '═══════════════════════════════════════════════';
+  lines.push(sep);
+  lines.push(`KOL FINGERPRINT: ${shortenAddress(r.walletAddress)}`);
+  lines.push(sep);
+  lines.push('');
+  lines.push(`Total unique tokens (30d): ${r.totalUniqueTokens}`);
+  lines.push(`  ↳ Tokens bought via swap:     ${r.swapTokenCount}`);
+  lines.push(`  ↳ Tokens received (no buy):   ${r.didntBuyCount}`);
+  lines.push(`Didn't-buy rate: ${(r.didntBuyPct * 100).toFixed(1)}%`);
+  lines.push('');
+  if (r.recentReceiptSamples.length > 0) {
+    lines.push('Recent free receipts:');
+    for (const s of r.recentReceiptSamples.slice(0, 5)) {
+      lines.push(`  • ${s.symbol ?? '???'}  ${s.amount.toLocaleString()} tokens`);
+    }
+    lines.push('');
+  }
+  lines.push(sep);
+  lines.push(verdictLine);
+  lines.push(sep);
+  return '```\n' + lines.join('\n') + '\n```';
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers used by Phase D formatters
+// ---------------------------------------------------------------------------
+
+function parseTwitterFromNotes(notes: string | null): string | null {
+  if (!notes) return null;
+  const m = /twitter:(@?\S+)/i.exec(notes);
+  return m ? m[1] : null;
+}
+
+function formatHm(epochMs: number, tz: string): string {
+  const fmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: tz,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  return fmt.format(new Date(epochMs));
+}
+
+// Re-export private helpers for Phase D modules to reuse.
+export { formatBigUsd as _formatBigUsd, formatDuration as _formatDuration };
 
 // ---------------------------------------------------------------------------
 // /recent (last N alerts)

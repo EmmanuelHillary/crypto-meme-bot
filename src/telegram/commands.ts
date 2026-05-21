@@ -21,6 +21,10 @@ import {
   formatVetHistory,
   formatTrackedWallets,
   formatRecentAlerts,
+  formatKolList,
+  formatWatchedTokens,
+  formatCoordHistory,
+  formatIdentifyKol,
   escapeMd,
 } from './formatters';
 import { vettingReportKeyboard } from './keyboards';
@@ -37,13 +41,27 @@ import {
 import { exportSingleTxt, exportBatch } from '../vetting/exporter';
 import {
   addWallet,
+  addKolWallet,
   removeWallet,
   pauseWallet,
   resumeWallet,
   getAllWallets,
+  getKolWallets,
   getWallet,
   getAllSubscribedAddresses,
 } from '../tracking/wallets';
+import {
+  getCoordinationHistory,
+  getCoordinationById,
+  muteCoordinationAlerts,
+} from '../coordination/detector';
+import {
+  startWatching,
+  stopWatching,
+  getAllWatched,
+} from '../coordination/watcher';
+import { identifyKol } from '../coordination/identify';
+import { getTokenInfo } from '../metadata/token';
 import { syncWebhook } from '../tracking/heliusWebhook';
 import { getRecentAlerts, getAlertBySignature } from '../tracking/alerts';
 import { appendAlertRow, ensureHeaders, updateNote } from '../journal/sheets';
@@ -450,6 +468,195 @@ export function registerCommands(bot: TelegramBot, config: AppConfig): void {
   );
 
   // ===================================================================
+  // Phase D — KOL + coordination + watched-token commands
+  // ===================================================================
+
+  // /addkol <address> <nickname> [@twitter_or_anything_else]
+  bot.onText(
+    /^\/addkol(?:@\w+)?\s+(\S+)\s+(.+)$/,
+    withAuth(async (msg, match) => {
+      const address = match?.[1]?.trim() ?? '';
+      const rest = match?.[2]?.trim() ?? '';
+      if (!isValidSolanaAddress(address)) {
+        await bot.sendMessage(msg.chat.id, '⚠️ Invalid Solana address.');
+        return;
+      }
+      // Split rest into nickname + optional twitter handle (last token starting with @).
+      const tokens = rest.split(/\s+/);
+      let twitterHandle: string | undefined;
+      if (tokens.length > 1 && tokens[tokens.length - 1].startsWith('@')) {
+        twitterHandle = tokens.pop();
+      }
+      const nickname = tokens.join(' ').trim();
+      if (nickname.length === 0 || nickname.length > 64) {
+        await bot.sendMessage(msg.chat.id, '⚠️ Nickname must be 1–64 characters.');
+        return;
+      }
+      addKolWallet({ address, nickname, twitterHandle });
+      try {
+        await syncWebhook(getAllSubscribedAddresses());
+      } catch (err) {
+        await bot.sendMessage(
+          msg.chat.id,
+          `⚠️ KOL saved but webhook sync failed: ${(err as Error).message}\nUse /syncwebhook to retry.`
+        );
+        return;
+      }
+      await bot.sendMessage(
+        msg.chat.id,
+        `✅ Added KOL *${escapeMd(nickname)}*${twitterHandle ? ` (${escapeMd(twitterHandle)})` : ''} \`${shortAddr(address)}\`.`,
+        { parse_mode: 'Markdown' }
+      );
+    })
+  );
+
+  bot.onText(
+    /^\/addkol(?:@\w+)?\s*$/,
+    withAuth(async (msg) => {
+      await bot.sendMessage(
+        msg.chat.id,
+        'Usage: `/addkol <address> <nickname> [@twitter_handle]`',
+        { parse_mode: 'Markdown' }
+      );
+    })
+  );
+
+  // /kols
+  bot.onText(
+    /^\/kols(?:@\w+)?$/,
+    withAuth(async (msg) => {
+      const rows = getKolWallets();
+      await bot.sendMessage(
+        msg.chat.id,
+        formatKolList(rows, config.runtime.displayTimezone),
+        { parse_mode: 'Markdown' }
+      );
+    })
+  );
+
+  // /removekol <address>
+  bot.onText(
+    /^\/removekol(?:@\w+)?\s+(\S+)\s*$/,
+    withAuth(async (msg, match) => {
+      const address = match?.[1]?.trim() ?? '';
+      if (!isValidSolanaAddress(address)) {
+        await bot.sendMessage(msg.chat.id, '⚠️ Invalid Solana address.');
+        return;
+      }
+      const existed = getWallet(address);
+      if (!existed) {
+        await bot.sendMessage(msg.chat.id, 'That address is not tracked.');
+        return;
+      }
+      if (existed.category !== 'kol') {
+        await bot.sendMessage(
+          msg.chat.id,
+          `That address is tracked as a *trader*, not a KOL. Use /removewallet instead.`,
+          { parse_mode: 'Markdown' }
+        );
+        return;
+      }
+      removeWallet(address);
+      try {
+        await syncWebhook(getAllSubscribedAddresses());
+      } catch (err) {
+        await bot.sendMessage(
+          msg.chat.id,
+          `⚠️ Removed locally but webhook sync failed: ${(err as Error).message}`
+        );
+        return;
+      }
+      await bot.sendMessage(
+        msg.chat.id,
+        `🗑 Removed KOL *${escapeMd(existed.nickname)}* (\`${shortAddr(address)}\`).`,
+        { parse_mode: 'Markdown' }
+      );
+    })
+  );
+
+  // /coordhistory [days]
+  bot.onText(
+    /^\/coordhistory(?:@\w+)?(?:\s+(\d+))?$/,
+    withAuth(async (msg, match) => {
+      const days = match && match[1] ? Math.min(90, Math.max(1, parseInt(match[1], 10))) : 7;
+      const rows = getCoordinationHistory(days);
+      await bot.sendMessage(
+        msg.chat.id,
+        formatCoordHistory(rows, config.runtime.displayTimezone),
+        { parse_mode: 'Markdown' }
+      );
+    })
+  );
+
+  // /watched
+  bot.onText(
+    /^\/watched(?:@\w+)?$/,
+    withAuth(async (msg) => {
+      const rows = getAllWatched();
+      await bot.sendMessage(
+        msg.chat.id,
+        formatWatchedTokens(rows, config.runtime.displayTimezone),
+        { parse_mode: 'Markdown' }
+      );
+    })
+  );
+
+  // /unwatch <token_address>
+  bot.onText(
+    /^\/unwatch(?:@\w+)?\s+(\S+)\s*$/,
+    withAuth(async (msg, match) => {
+      const token = match?.[1]?.trim() ?? '';
+      if (!isValidSolanaAddress(token)) {
+        await bot.sendMessage(msg.chat.id, '⚠️ Invalid token address.');
+        return;
+      }
+      const removed = stopWatching(token);
+      await bot.sendMessage(
+        msg.chat.id,
+        removed ? `🛑 Unwatched \`${shortAddr(token)}\`.` : 'Token was not on the watch list.',
+        { parse_mode: 'Markdown' }
+      );
+    })
+  );
+
+  // /mutecoord [hours]
+  bot.onText(
+    /^\/mutecoord(?:@\w+)?(?:\s+(\d+))?$/,
+    withAuth(async (msg, match) => {
+      const hours = match && match[1] ? Math.min(168, Math.max(1, parseInt(match[1], 10))) : config.coordination.muteAlertsHours;
+      muteCoordinationAlerts(hours);
+      await bot.sendMessage(msg.chat.id, `🔕 Coordination alerts muted for ${hours}h.`);
+    })
+  );
+
+  // /identifykol <address>
+  bot.onText(
+    /^\/identifykol(?:@\w+)?\s+(\S+)\s*$/,
+    withAuth(async (msg, match) => {
+      const address = match?.[1]?.trim() ?? '';
+      if (!isValidSolanaAddress(address)) {
+        await bot.sendMessage(msg.chat.id, '⚠️ Invalid Solana address.');
+        return;
+      }
+      const progress = await bot.sendMessage(
+        msg.chat.id,
+        `⏳ Analyzing \`${shortAddr(address)}\` for KOL signals...`,
+        { parse_mode: 'Markdown' }
+      );
+      try {
+        const report = await identifyKol(address, config);
+        try { await bot.deleteMessage(msg.chat.id, progress.message_id); } catch { /* */ }
+        await bot.sendMessage(msg.chat.id, formatIdentifyKol(report), { parse_mode: 'Markdown' });
+      } catch (err) {
+        await bot.editMessageText(`❌ identifykol failed: ${(err as Error).message}`, {
+          chat_id: msg.chat.id,
+          message_id: progress.message_id,
+        });
+      }
+    })
+  );
+
+  // ===================================================================
   // Multi-message input listener (vetbatch + note flow)
   // ===================================================================
   bot.on('message', async (msg) => {
@@ -599,6 +806,45 @@ export function registerCommands(bot: TelegramBot, config: AppConfig): void {
               `📝 Reply within 5 minutes with the note text. /cancel to abort.`
             );
           }
+        }
+      }
+
+      // ---- coord:* (coordination alert buttons) ----
+      else if (scope === 'coord') {
+        if (action === 'watch') {
+          // arg format: '<tokenAddress>:<alertId>'
+          const [tokenAddress, alertIdStr] = arg.split(':');
+          if (!isValidSolanaAddress(tokenAddress)) {
+            await bot.sendMessage(chatId, '⚠️ Bad token address in callback.');
+          } else {
+            const alertId = Number(alertIdStr);
+            const alert = Number.isFinite(alertId) ? getCoordinationById(alertId) : null;
+            let initialMc: number | null = null;
+            let symbol: string | null = alert?.token_symbol ?? null;
+            try {
+              const info = await getTokenInfo(tokenAddress);
+              initialMc = info.marketCapUsd;
+              symbol = symbol ?? info.symbol;
+            } catch { /* */ }
+            startWatching({
+              tokenAddress,
+              tokenSymbol: symbol,
+              alertId: Number.isFinite(alertId) ? alertId : null,
+              watchDurationHours: config.coordination.watchDurationHours,
+              initialMarketCap: initialMc,
+            });
+            await bot.sendMessage(
+              chatId,
+              `👀 Watching ${symbol ? `$${symbol}` : `\`${shortAddr(tokenAddress)}\``} for ${config.coordination.watchDurationHours}h.`,
+              { parse_mode: 'Markdown' }
+            );
+          }
+        } else if (action === 'mute') {
+          muteCoordinationAlerts(config.coordination.muteAlertsHours);
+          await bot.sendMessage(
+            chatId,
+            `🔕 Coordination alerts muted for ${config.coordination.muteAlertsHours}h.`
+          );
         }
       }
 

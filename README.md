@@ -11,7 +11,7 @@ A Telegram-driven Node.js bot that vets Solana wallets, tracks approved ones via
 | **A** | Foundation: scaffold, config, SQLite, logger, Telegram skeleton, Express receiver, connectivity tests | ✅ done |
 | **B** | Vetting engine: `/vet`, `/vetbatch`, `/vethistory`, `/export`, `/exportbatch` | ✅ done |
 | **C** | Tracking + alerts: `/addwallet`, `/removewallet`, `/wallets`, `/pause(wallet)`, webhook dispatch, Sheets journaling, add-note flow, 6h webhook health monitor | ✅ done |
-| D | Polish: alert grouping, multi-wallet alert dedup, VPS deploy guide | ⏳ |
+| **D** | KOL coordination detection: `/addkol`, `/identifykol`, coordination engine, `/coordhistory`, watched tokens, KOL exit + escalation + MC threshold alerts, Coordination Sheets tab | ✅ done |
 
 ---
 
@@ -145,18 +145,23 @@ solana-wallet-bot/
 │   ├── webhook/                  # server.ts, signature.ts, parser.ts
 │   ├── vetting/                  # runner, fetcher, activity, pnl, funding, sniper, report, exporter
 │   ├── tracking/                 # wallets.ts, heliusWebhook.ts, alerts.ts
+│   ├── coordination/             # detector.ts, watcher.ts, identify.ts  (Phase D)
 │   ├── metadata/                 # price.ts, token.ts
 │   ├── journal/                  # sheets.ts
 │   └── utils/                    # logger, retry, rateLimiter, helius, solana, swapDetector, stablecoins
 ├── scripts/
 │   ├── test-sheets.js            # Sheets connectivity check
 │   ├── test-helius.js            # Helius RPC + webhook list check
-│   ├── test-webhook.js           # post a synthetic enhanced-tx to local receiver
-│   └── vet-cli.ts                # `npm run vet -- <wallet> [--debug] [--force]`
+│   ├── test-webhook.js           # post a synthetic enhanced-tx (swap or receipt)
+│   ├── test-mc-threshold.ts      # `npm run test:mc` — smoke-test 2x/5x/10x pings (Phase D)
+│   ├── vet-cli.ts                # `npm run vet -- <wallet> [--debug] [--force]`
+│   └── identifykol-cli.ts        # `npm run identifykol -- <wallet>`
 ├── config/
 │   ├── vetting-config.json
 │   ├── cex-addresses.json
-│   └── wallets.json
+│   ├── wallets.json
+│   ├── coordination-config.json   (Phase D)
+│   └── ignored-tokens.json        (Phase D — airdrops to exclude from receipts)
 ├── data/                         # bot.db, tx-cache/, exports/  (gitignored)
 ├── logs/                         # bot-YYYY-MM-DD.log           (gitignored)
 ├── .env.example
@@ -193,6 +198,18 @@ solana-wallet-bot/
 - `/sheetstest` — append a marker row + ensure headers exist
 
 Each alert carries inline buttons: 📈 DexScreener, 🔍 Rugcheck, 👤 GMGN, 🔕 Mute wallet, 📝 Add note. Tap "Add note" then send your text within 5 minutes to attach it to the alert's Sheets row.
+
+**KOL coordination (Phase D)**
+- `/addkol <address> <nickname> [@twitter]` — track a KOL wallet (category=kol). KOLs trigger receipt + coordination alerts, NOT buy alerts.
+- `/kols` — list KOL wallets with twitter handle + last-active time.
+- `/removekol <address>` — remove a KOL.
+- `/identifykol <address>` — analyze a wallet's last 30 days and report its "didn't-buy" rate. Verdict bands: `>60%` = likely KOL, `30–60%` = suspicious, `<30%` = trader.
+- `/coordhistory [days]` — last N days of coordination alerts (default 7).
+- `/watched` — currently watched tokens with time remaining + peak MC.
+- `/unwatch <token>` — manually stop watching a token.
+- `/mutecoord [hours]` — silence coordination alerts for N hours (default 24).
+
+Each coordination alert carries: 📈 DexScreener, 🔍 Rugcheck, 🗺 Bubblemaps, 👀 Watch Token (48h follow-on), 🔕 Mute Coordination Alerts (24h). Watching a token surfaces three additional alert types: KOL exits, coordination escalations (more KOLs receiving), and MC threshold alerts (2x / 5x / 10x by default).
 
 ---
 
@@ -254,6 +271,76 @@ Three likely causes: (1) the wallet isn't in `tracked_wallets` — check `/walle
 
 **ngrok URL changed but Helius is still posting to the old one**
 Update `HELIUS_WEBHOOK_URL` in `.env`, restart the bot, and run `/syncwebhook` so Helius gets the new URL. The bot looks up its webhook by stored id first, then by URL — both have to match for the auto-recovery to work.
+
+**Coordination smoke test (Phase D)**
+
+To verify the coordination detector end-to-end without waiting for a real on-chain shill:
+
+```bash
+# 1. Seed three KOL wallets
+/addkol 7xKw...AAAA techfren @techfren
+/addkol 7xKw...BBBB memetrader @memetrader
+/addkol 7xKw...CCCC degenking @degenking
+
+# 2. Fire 3 synthetic receipts of the SAME random mint from terminal
+MINT=$(node -e "console.log(Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2)+'x')")
+node scripts/test-webhook.js 7xKw...AAAA receipt "$MINT" DevSrcWallet
+node scripts/test-webhook.js 7xKw...BBBB receipt "$MINT" DevSrcWallet
+node scripts/test-webhook.js 7xKw...CCCC receipt "$MINT" DevSrcWallet
+
+# 3. Bot should fire one coordination alert in Telegram within 1–2s of
+#    the third receipt.
+```
+
+If the alert doesn't fire, check `coordination_alerts` table contents:
+
+```bash
+sqlite3 data/bot.db 'SELECT id, token_address, wallet_count, fired_at FROM coordination_alerts;'
+```
+
+Also confirm the KOLs have `last_active_at` set (the freshness filter requires it):
+
+```bash
+sqlite3 data/bot.db "SELECT nickname, category, datetime(last_active_at/1000,'unixepoch') FROM tracked_wallets WHERE category='kol';"
+```
+
+**Market-cap threshold smoke test (Phase D)**
+
+To verify the `🚀 2x / 5x / 10x` watched-token pings without waiting for a token
+to actually pump. The script seeds a watched row whose `initial_market_cap` is
+set to `liveMarketCap / desiredMultiplier`, so one poll trips every threshold at
+or below that multiplier.
+
+```bash
+# Fire all three tiers (2x, 5x, 10x) now, against WIF's live MC. Boots a
+# send-only Telegram client, so it's safe to run while `npm run dev` is up.
+npm run test:mc
+
+# A specific token, and a multiplier that only trips 2x and 5x:
+npm run test:mc -- <token_mint> 6
+
+# Don't fire from the script — just seed the row and let the running bot's
+# poller fire within mcPollIntervalMinutes (default 5). Lower that value in
+# config/coordination-config.json for a faster loop.
+npm run test:mc -- <token_mint> 12 --seed-only
+
+# Leave the seeded watched_tokens row in place afterwards (default removes it):
+npm run test:mc -- <token_mint> 12 --keep
+```
+
+Re-running the immediate test should produce **no** new pings — the tiers are
+deduped via the row's `thresholds_hit` JSON. Inspect it directly:
+
+```bash
+sqlite3 data/bot.db "SELECT token_symbol, initial_market_cap, highest_mc_seen, thresholds_hit FROM watched_tokens;"
+```
+
+If you get `No usable market cap…`, the chosen mint has no MC from
+Birdeye/Jupiter — pick a liquid token (the default WIF works).
+
+**Coordination tab missing in Google Sheets**
+
+The bot auto-creates a tab called `Coordination` on the first coordination alert. If you don't see it, check the bot log for `Created Sheets tab { tab: 'Coordination' }` or run `/sheetstest` to force a permission check. Service account must be an Editor on the workbook.
 
 ---
 

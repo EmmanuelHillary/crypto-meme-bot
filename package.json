@@ -10,7 +10,9 @@
     "test:sheets": "node scripts/test-sheets.js",
     "test:helius": "node scripts/test-helius.js",
     "test:webhook": "node scripts/test-webhook.js",
+    "test:mc": "ts-node-dev --transpile-only scripts/test-mc-threshold.ts",
     "vet": "ts-node-dev --transpile-only scripts/vet-cli.ts",
+    "identifykol": "ts-node-dev --transpile-only scripts/identifykol-cli.ts",
     "typecheck": "tsc --noEmit"
   },
   "engines": {

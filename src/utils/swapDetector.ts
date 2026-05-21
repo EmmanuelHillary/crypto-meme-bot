@@ -175,6 +175,92 @@ function nativeSolDeltaForWallet(tx: HeliusEnhancedTx, wallet: string): number {
 }
 
 // ---------------------------------------------------------------------------
+// Token receipt detection (Phase D — KOL coordination)
+// ---------------------------------------------------------------------------
+
+export interface TokenReceipt {
+  isReceipt: boolean;
+  tokenMint: string | null;
+  tokenAmount: number;
+  fromAddress: string | null;
+}
+
+/**
+ * A "receipt" is a non-swap incoming SPL token transfer.
+ * KOL coordination detection runs on these.
+ *
+ * Conditions:
+ *   1. The wallet did not spend SOL meaningfully in this tx (only fees).
+ *   2. tokenTransfers has at least one entry where toUserAccount === wallet
+ *      AND mint is not SOL / wrapped SOL / a stablecoin.
+ *   3. The wallet did not send any SPL tokens out (else it's a swap-like).
+ *
+ * The caller provides the ignored-mints set (stablecoins are excluded by
+ * the dedicated stablecoins module; this set is for airdrop / dust mints
+ * config'd at the project level).
+ */
+export function detectTokenReceipt(
+  tx: HeliusEnhancedTx,
+  walletAddress: string,
+  ignoredMints: ReadonlySet<string>
+): TokenReceipt {
+  // Step 1: did the wallet spend SOL?  Anything more than ~fee = not a receipt.
+  const acct = (tx.accountData ?? []).find((a) => a.account === walletAddress);
+  if (acct) {
+    const fee = tx.feePayer === walletAddress ? (tx.fee ?? 0) : 0;
+    // Net SOL out (positive = SOL paid above the fee).
+    const netOutLamports = -(acct.nativeBalanceChange ?? 0) - fee;
+    if (netOutLamports > 10_000) {
+      // > 0.00001 SOL above the fee = treated as a paid leg, not a free receipt.
+      return NOT_A_RECEIPT;
+    }
+  }
+
+  // Step 2: scan tokenTransfers for incoming non-ignored SPL tokens.
+  const transfers = tx.tokenTransfers ?? [];
+  let chosenMint: string | null = null;
+  let chosenAmount = 0;
+  let chosenFrom: string | null = null;
+  let outboundTokens = false;
+
+  for (const t of transfers) {
+    if (t.mint === SOL_MINT) continue;
+    if (ignoredMints.has(t.mint)) continue;
+    const amt = Number(t.tokenAmount ?? 0);
+    if (!Number.isFinite(amt) || amt === 0) continue;
+
+    if (t.toUserAccount === walletAddress) {
+      // Pick the largest single incoming leg as "the" receipt for this tx.
+      if (amt > chosenAmount) {
+        chosenAmount = amt;
+        chosenMint = t.mint;
+        chosenFrom = t.fromUserAccount ?? null;
+      }
+    } else if (t.fromUserAccount === walletAddress) {
+      outboundTokens = true;
+    }
+  }
+
+  // Step 3: outbound tokens means this was a swap-like, not a free receipt.
+  if (outboundTokens) return NOT_A_RECEIPT;
+  if (!chosenMint) return NOT_A_RECEIPT;
+
+  return {
+    isReceipt: true,
+    tokenMint: chosenMint,
+    tokenAmount: chosenAmount,
+    fromAddress: chosenFrom,
+  };
+}
+
+const NOT_A_RECEIPT: TokenReceipt = {
+  isReceipt: false,
+  tokenMint: null,
+  tokenAmount: 0,
+  fromAddress: null,
+};
+
+// ---------------------------------------------------------------------------
 // Dust / irrelevant-tx filter
 // ---------------------------------------------------------------------------
 

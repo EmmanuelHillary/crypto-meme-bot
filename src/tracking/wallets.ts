@@ -19,6 +19,7 @@ export interface AddWalletInput {
   address: string;
   nickname: string;
   notes?: string;
+  category?: 'trader' | 'kol';
 }
 
 export function addWallet(input: AddWalletInput): TrackedWalletRow {
@@ -29,16 +30,34 @@ export function addWallet(input: AddWalletInput): TrackedWalletRow {
   if (input.nickname.length > 64) {
     throw new Error('nickname must be 64 characters or fewer');
   }
+  const category: 'trader' | 'kol' = input.category ?? 'trader';
   const db = getDb();
   const now = Date.now();
   db.prepare(
-    `INSERT INTO tracked_wallets (address, nickname, notes, added_at, active)
-     VALUES (?, ?, ?, ?, 1)
+    `INSERT INTO tracked_wallets (address, nickname, notes, added_at, active, category)
+     VALUES (?, ?, ?, ?, 1, ?)
      ON CONFLICT(address) DO UPDATE SET nickname = excluded.nickname,
                                         notes    = excluded.notes,
-                                        active   = 1`
-  ).run(input.address, input.nickname, input.notes ?? null, now);
+                                        active   = 1,
+                                        category = excluded.category`
+  ).run(input.address, input.nickname, input.notes ?? null, now, category);
   return getWallet(input.address)!;
+}
+
+/** Convenience for `/addkol` — same as addWallet with category='kol'. */
+export function addKolWallet(args: {
+  address: string;
+  nickname: string;
+  twitterHandle?: string;
+}): TrackedWalletRow {
+  // Twitter handle lives in `notes` per the Phase D spec.
+  const notes = args.twitterHandle ? `twitter:${args.twitterHandle}` : undefined;
+  return addWallet({
+    address: args.address,
+    nickname: args.nickname,
+    notes,
+    category: 'kol',
+  });
 }
 
 export function removeWallet(address: string): boolean {
@@ -101,4 +120,38 @@ export function getWalletMap(): Map<string, TrackedWalletRow> {
   const map = new Map<string, TrackedWalletRow>();
   for (const w of getAllWallets()) map.set(w.address, w);
   return map;
+}
+
+// ---------------------------------------------------------------------------
+// Phase D — category helpers
+// ---------------------------------------------------------------------------
+
+export function getKolWallets(): TrackedWalletRow[] {
+  return getDb()
+    .prepare<[], TrackedWalletRow>(
+      `SELECT * FROM tracked_wallets WHERE category = 'kol' ORDER BY added_at DESC`
+    )
+    .all();
+}
+
+export function getTraderWallets(): TrackedWalletRow[] {
+  return getDb()
+    .prepare<[], TrackedWalletRow>(
+      `SELECT * FROM tracked_wallets WHERE category = 'trader' ORDER BY added_at DESC`
+    )
+    .all();
+}
+
+/**
+ * Update last_active_at on every transaction involving the wallet — used
+ * by the KOL freshness filter in the coordination detector.
+ */
+export function bumpLastActive(addresses: Iterable<string>, atMs: number): void {
+  const stmt = getDb().prepare(
+    `UPDATE tracked_wallets SET last_active_at = ? WHERE address = ?`
+  );
+  const trans = getDb().transaction((rows: string[]) => {
+    for (const a of rows) stmt.run(atMs, a);
+  });
+  trans([...addresses]);
 }

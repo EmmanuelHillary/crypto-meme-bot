@@ -49,6 +49,25 @@ export interface SeedWallet {
   address: string;
   nickname: string;
   notes?: string;
+  category?: 'trader' | 'kol';
+}
+
+export interface CoordinationConfig {
+  windowHours: number;
+  minWalletThreshold: number;
+  ignoreSmallReceipts: boolean;
+  minReceiptUsdValue: number;
+  kolFreshnessRequiredDays: number;
+  watchDurationHours: number;
+  mcThresholdMultipliers: number[];
+  mcPollIntervalMinutes: number;
+  muteAlertsHours: number;
+}
+
+export interface IgnoredToken {
+  mint: string;
+  symbol?: string;
+  reason?: string;
 }
 
 export interface AppConfig {
@@ -90,6 +109,8 @@ export interface AppConfig {
   vetting: VettingConfig;
   cexAddresses: CexAddress[];
   seedWallets: SeedWallet[];
+  coordination: CoordinationConfig;
+  ignoredTokens: IgnoredToken[];
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +245,22 @@ export function loadConfig(): AppConfig {
     cexAddresses: readJson<CexAddress[]>(path.join(configDir, 'cex-addresses.json')),
     seedWallets: fs.existsSync(path.join(configDir, 'wallets.json'))
       ? readJson<SeedWallet[]>(path.join(configDir, 'wallets.json'))
+      : [],
+    coordination: fs.existsSync(path.join(configDir, 'coordination-config.json'))
+      ? readJson<CoordinationConfig>(path.join(configDir, 'coordination-config.json'))
+      : {
+          windowHours: 4,
+          minWalletThreshold: 3,
+          ignoreSmallReceipts: true,
+          minReceiptUsdValue: 50,
+          kolFreshnessRequiredDays: 30,
+          watchDurationHours: 48,
+          mcThresholdMultipliers: [2, 5, 10],
+          mcPollIntervalMinutes: 5,
+          muteAlertsHours: 24,
+        },
+    ignoredTokens: fs.existsSync(path.join(configDir, 'ignored-tokens.json'))
+      ? readJson<IgnoredToken[]>(path.join(configDir, 'ignored-tokens.json'))
       : [],
   };
 
