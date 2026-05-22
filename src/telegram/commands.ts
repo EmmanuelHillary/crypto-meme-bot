@@ -426,6 +426,7 @@ export function registerCommands(bot: TelegramBot, config: AppConfig): void {
           { parse_mode: 'Markdown' }
         );
       } catch (err) {
+        console.error('syncWebhook failed', JSON.stringify(err, null, 2));
         await bot.sendMessage(msg.chat.id, `❌ Sync failed: ${(err as Error).message}`);
       }
     })
